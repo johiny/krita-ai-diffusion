@@ -357,6 +357,7 @@ async def test_history(workflows_dir: Path, legacy_timestamp: bool):
         assert annotation is not None
         state = json.loads(annotation.data())
         del state["history"][0]["timestamp"]
+        state["history"][0]["params"].update(selection_mask=None, selection_bounds=None)
         model1.document.annotate("ui.json", QByteArray(json.dumps(state).encode()))
 
     before_restore = datetime.now(timezone.utc)

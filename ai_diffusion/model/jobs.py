@@ -86,6 +86,9 @@ class JobParams:
             _move_field(data, "style", data["metadata"])
             _move_field(data, "sampler", data["metadata"])
             _move_field(data, "checkpoint", data["metadata"])
+        # Selection upscale builds also saved these temporary compositing fields.
+        data.pop("selection_mask", None)
+        data.pop("selection_bounds", None)
         return JobParams(**data)
 
     @classmethod
