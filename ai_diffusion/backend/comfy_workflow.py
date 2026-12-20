@@ -434,6 +434,12 @@ class ComfyWorkflow:
                 width=extent.width,
                 height=extent.height,
             )
+        elif scheduler == "ph3":
+            return self.add(
+                "ManualSigmas",
+                1,
+                sigmas="1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0",
+            )
         elif scheduler == "qwen21_turbo":
             # Distillation schedule fixed by the official Qwen Image 2.1 Turbo template.
             # The sigma list defines the 8 steps; the steps argument is ignored.
@@ -517,6 +523,28 @@ class ComfyWorkflow:
             return self.add_cached("UnetLoaderGGUF", 1, unet_name=model_name)
         return self.add_cached("UNETLoader", 1, unet_name=model_name, weight_dtype="default")
 
+    def h3_conditioning(
+        self,
+        arch: Arch,
+        clip: Output,
+        vae: Output,
+        prompt: str | Output,
+        extent: Extent,
+        images: list[Output],
+    ):
+        node = "PH3ImageConditioning" if arch is Arch.ph3 else "MiniMaxH3ImageConditioning"
+        inputs = {f"images.image_{i}": image for i, image in enumerate(images, 1)}
+        return self.add(
+            node,
+            2,
+            clip=clip,
+            vae=vae,
+            prompt=prompt,
+            width=extent.width,
+            height=extent.height,
+            **inputs,
+        )
+
     def load_clip(self, clip_name: str, type: str):
         node = "CLIPLoader"
         if clip_name.endswith(".gguf"):
@@ -558,10 +586,11 @@ class ComfyWorkflow:
     def load_model_patch(self, model_name: str):
         return self.add_cached("ModelPatchLoader", 1, name=model_name)
 
-    def load_lora_model(self, model: Output, lora_name: str, strength: float):
-        return self.add(
-            "LoraLoaderModelOnly", 1, model=model, lora_name=lora_name, strength_model=strength
-        )
+    def load_lora_model(self, model: Output, lora_name: str, strength: float, *, bypass=False):
+        node = "LoraLoaderModelOnly"
+        if bypass and "LoraLoaderBypassModelOnly" in self.node_defs:
+            node = "LoraLoaderBypassModelOnly"
+        return self.add(node, 1, model=model, lora_name=lora_name, strength_model=strength)
 
     def load_lora(self, model: Output, clip: Output, lora_name, strength_model, strength_clip):
         return self.add(

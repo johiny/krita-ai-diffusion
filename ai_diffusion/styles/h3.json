@@ -1,0 +1,23 @@
+{
+    "name": "MiniMax H3",
+    "version": 2,
+    "architecture": "h3",
+    "checkpoints": [
+        "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "minimax_h3_image_bf16.safetensors",
+        "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    ],
+    "loras": [],
+    "style_prompt": "",
+    "negative_prompt": "",
+    "vae": "Checkpoint Default",
+    "prompt_upsampler": false,
+    "preferred_resolution": 2000,
+    "sampler": "MiniMax H3",
+    "sampler_steps": 6,
+    "cfg_scale": 1.0,
+    "live_sampler": "MiniMax H3",
+    "live_sampler_steps": 6,
+    "live_cfg_scale": 1.0
+}

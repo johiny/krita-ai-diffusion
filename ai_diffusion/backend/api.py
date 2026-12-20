@@ -65,6 +65,10 @@ class CheckpointInput:
     self_attention_guidance: bool = False
     dynamic_caching: bool = False
     tiled_vae: bool = False
+    prompt_upsampler: str = ""
+    prompt_task: str = ""
+    prompt_system: str = ""
+    h3_text_encoder: str = ""
 
 
 @dataclass

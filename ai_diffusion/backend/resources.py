@@ -93,6 +93,8 @@ class Arch(Enum):
     ernie = "ERNIE Image"
     krea2 = "Krea 2"
     moss = "Moss"
+    h3 = "MiniMax H3"
+    ph3 = "P-H3 Image"
 
     auto = "Automatic"
     all = "All"
@@ -141,6 +143,10 @@ class Arch(Enum):
             return Arch.krea2
         if string == "moss-image":
             return Arch.moss
+        if string in ("ph3", "p-h3-image", "p-image-oss"):
+            return Arch.ph3
+        if string in ("h3", "minimax-h3", "minimax_h3", "minimax-h3-image", "minimax_h3_image"):
+            return Arch.h3
         return None
 
     @staticmethod
@@ -160,6 +166,7 @@ class Arch(Enum):
         return (
             a is b
             or (a.is_sdxl_like and b.is_sdxl_like)
+            or (a is Arch.ph3 and b is Arch.h3)
             or (a.is_flux_like and b.is_flux_like)
             or (a.is_qwen_like and b.is_qwen_like)
         )
@@ -208,7 +215,11 @@ class Arch(Enum):
 
     @property
     def supports_edit(self):  # includes text-to-image models that can also edit
-        return self.is_edit or self.is_flux2 or self is Arch.qwen2
+        return self.is_edit or self.is_flux2 or self is Arch.qwen2 or self.is_h3
+
+    @property
+    def is_h3(self):
+        return self in (Arch.h3, Arch.ph3)
 
     @property
     def is_sdxl_like(self):
@@ -256,6 +267,10 @@ class Arch(Enum):
                 return ["ministral"]
             case Arch.krea2:
                 return ["qwen_3vl_4b"]
+            case Arch.h3:
+                return ["qwen_3vl_32b"]
+            case Arch.ph3:
+                return ["p_h3_image"]
             case Arch.moss:
                 return ["qwen_35_9b"]
             case _:
@@ -283,6 +298,8 @@ class Arch(Enum):
             Arch.ernie,
             Arch.krea2,
             Arch.moss,
+            Arch.h3,
+            Arch.ph3,
         ]
 
 
@@ -425,7 +442,7 @@ class ControlMode(Enum):
 
     def can_substitute_instruction(self, arch: Arch):
         """True if this control mode is covered by instruction-following edit models."""
-        if arch.is_flux2 or arch is Arch.qwen2:
+        if arch.is_flux2 or arch is Arch.qwen2 or arch.is_h3:
             return self in [
                 ControlMode.style,
                 ControlMode.composition,
@@ -848,6 +865,14 @@ search_paths: dict[str, list[str]] = {
     resource_id(ResourceKind.vae, Arch.zimage, "default"): ["z-image", "flux-", "flux_", "flux/", "flux1", "ae.s"],
     resource_id(ResourceKind.vae, Arch.ernie, "default"): ["flux2"],
     resource_id(ResourceKind.vae, Arch.krea2, "default"): ["qwen_image"],
+    resource_id(ResourceKind.text_encoder, Arch.h3, "qwen_3vl_32b"): ["qwen3vl_32b_minimax_h3_int8", "qwen3vl_32b_minimax_h3", "qwen_3vl_32b_minimax_h3"],
+    resource_id(ResourceKind.text_encoder, Arch.ph3, "p_h3_image"): ["p-h3-image_text_encoder", "p-image-oss_text_encoder"],
+    resource_id(ResourceKind.text_encoder, Arch.h3, "upsampler"): ["qwen3.8_27b_minimax_h3_image_pe", "minimax_h3_image_pe"],
+    resource_id(ResourceKind.text_encoder, Arch.h3, "edit_upsampler"): ["qwen3.5_9b_w4a8_gptq", "qwen3.5_9b_"],
+    resource_id(ResourceKind.text_encoder, Arch.ph3, "upsampler"): ["p-h3-image_prompt_upsampler", "p-image-oss_prompt_upsampler"],
+    resource_id(ResourceKind.lora, Arch.ph3, "p_h3_image"): ["p-h3-image_lora", "p-image-oss_lora"],
+    resource_id(ResourceKind.vae, Arch.h3, "default"): ["minimax_h3_image_vae"],
+    resource_id(ResourceKind.vae, Arch.ph3, "default"): ["p-h3-image_vae", "p-image-oss_vae"],
     resource_id(ResourceKind.vae, Arch.moss, "default"): ["flux2"],
 }
 # fmt: on
@@ -889,6 +914,10 @@ required_resource_ids = {
     ResourceId(ResourceKind.text_encoder, Arch.krea2, "qwen_3vl_4b"),
     ResourceId(ResourceKind.vae, Arch.krea2, "default"),
     ResourceId(ResourceKind.text_encoder, Arch.moss, "qwen_35_9b"),
+    ResourceId(ResourceKind.text_encoder, Arch.h3, "qwen_3vl_32b"),
+    ResourceId(ResourceKind.vae, Arch.h3, "default"),
+    ResourceId(ResourceKind.text_encoder, Arch.ph3, "p_h3_image"),
+    ResourceId(ResourceKind.vae, Arch.ph3, "default"),
     ResourceId(ResourceKind.vae, Arch.moss, "default"),
 }
 

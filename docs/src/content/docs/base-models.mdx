@@ -21,6 +21,7 @@ The plugin supports:
 * [Z-Image](#z-image)
 
 The following base models have limited support:
+* [MiniMax H3 and P-H3 Image](#minimax-h3-and-p-h3-image)
 * <ExternalLink href="https://github.com/Acly/krita-ai-diffusion/discussions/2477">Anima</ExternalLink>
 * <ExternalLink href="https://github.com/Acly/krita-ai-diffusion/discussions/2691">MOSS Image</ExternalLink>
 * <ExternalLink href="https://github.com/Acly/krita-ai-diffusion/discussions/2547">Krea 2</ExternalLink>
@@ -117,6 +118,60 @@ photographic content. It can produce a much wider variety of styles, but
 images are less consistent and generation time is much slower. You can
 [download it manually](https://huggingface.co/Comfy-Org/z_image/blob/main/split_files/diffusion_models/z_image_bf16.safetensors)
 if you want to experiment.
+
+### MiniMax H3 and P-H3 Image
+
+Use a custom ComfyUI server with the [P-H3 text encoder fix](https://github.com/Comfy-Org/ComfyUI/pull/18368)
+(included in v0.49.0). Earlier builds affected by this issue can reproduce the input image
+even when the prompt asks for a different pose.
+The server also needs a version of External Tooling Nodes that identifies MiniMax H3
+and MiniMax H3 Image. The plugin uses the architecture reported by the server, so
+renaming a checkpoint cannot fix an unknown architecture.
+
+* **MiniMax H3** uses the H3 image VAE and Qwen3-VL 32B MiniMax text encoder.
+  Copy the style and select a compatible FL2VA or Ref2VA video checkpoint or fine-tune
+  to generate still images directly. The P-H3 LoRA is optional.
+* **P-H3 Image** uses the [Pruna models](https://huggingface.co/PrunaAI/P-Image-OSS-Comfy)
+  and an eight-step schedule. Select a P-H3 checkpoint or a compatible H3 video model.
+  For H3 video models the plugin adds the P-H3 Image LoRA by default. To try a
+  fine-tune without the adapter, copy the style and turn off **Automatically add
+  P-H3 Image LoRA** in the advanced checkpoint settings. Manually added LoRAs
+  still apply. P-H3 defaults to a minimum of 4 megapixels. To change this, set
+  **Preferred Resolution** in the advanced checkpoint settings. A value of 2000
+  corresponds to 4 megapixels. The performance limit still applies.
+
+Both styles offer **Expand prompts** in the advanced checkpoint settings.
+It is off by default. Live mode always uses the original prompt.
+
+* **MiniMax H3 Image** uses [MiniMax-H3-Image-PE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
+  (`qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors`) for text-to-image.
+  Edits and reference images use `qwen3.5_9b_w4a8_gptq.safetensors`.
+  To use the [MiniMax instructions](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image-PE/tree/main/prompt),
+  copy `t2i/system_prompt.txt`, `t2i/task_prompt.txt` and `edit/task_prompt.txt` into
+  `ai_diffusion/presets/minimax_h3/` in Krita's resource folder, keeping the subdirectories.
+  The plugin uses shorter built-in instructions if the required files are missing.
+* **P-H3 Image** uses Pruna's prompt upsampler for generation and editing with up to
+  nine images, including the canvas.
+
+Place the checkpoint in `models/diffusion_models`, text encoder and optional prompt
+upsampler in `models/text_encoders`, VAE in `models/vae` and LoRA in `models/loras`.
+To keep the H3 image VAE and use Pruna's encoder, enable **Use P-H3 text encoder**
+in the advanced checkpoint settings of a MiniMax H3 style.
+
+Add reference layers in the order you want to use them. When editing, the canvas
+is `<Picture 1>` and the first reference layer is `<Picture 2>`. When generating
+without a canvas, the first reference layer is `<Picture 1>`. The plugin accepts
+up to 16 images for MiniMax H3 or 9 for P-H3, including the canvas.
+
+The strength slider switches between generation and editing, but edits always use
+the full sampling schedule. H3 starts from noise and uses the canvas as a reference.
+When you use a selection, the plugin blends the generated result into the original
+after sampling. Include both the old and new positions of anything you want to move.
+Leave room for blending and avoid cutting through faces or other detailed features.
+Region prompts and tiled diffusion upscaling are unsupported.
+
+The selection workflow and multi-image prompt expansion were inspired by
+[SHoogstad's H3 integration](https://github.com/SHoogstad/diffusion-for-krita/blob/075c6e362416c6ab62682b85b07a782b31ca41f3/ai_diffusion/backend/workflow.py#L1532-L1622).
 
 ## Installation
 

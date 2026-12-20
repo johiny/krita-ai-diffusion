@@ -242,6 +242,7 @@ class StylePresets(SettingsTab):
         self._layout.addWidget(self._checkpoint_warning, alignment=Qt.AlignmentFlag.AlignRight)
 
         checkpoint_advanced = ExpanderButton(_("Checkpoint configuration (advanced)"), self)
+        self._checkpoint_advanced = checkpoint_advanced
         checkpoint_advanced.toggled.connect(self._toggle_checkpoint_advanced)
         self._layout.addWidget(checkpoint_advanced)
 
@@ -266,6 +267,15 @@ class StylePresets(SettingsTab):
         resolution_check = self._resolution_spin.add_checkbox(_("Override"))
         resolution_check.toggled.connect(self._toggle_preferred_resolution)
 
+        self._ph3_encoder = add(
+            "use_ph3_encoder", SwitchSetting(StyleSettings.use_ph3_encoder, parent=self)
+        )
+        self._ph3_lora = add(
+            "auto_ph3_lora", SwitchSetting(StyleSettings.auto_ph3_lora, parent=self)
+        )
+        self._upsampler = add(
+            "prompt_upsampler", SwitchSetting(StyleSettings.prompt_upsampler, parent=self)
+        )
         self._zsnr = add(
             "v_prediction_zsnr", SwitchSetting(StyleSettings.v_prediction_zsnr, parent=self)
         )
@@ -280,6 +290,9 @@ class StylePresets(SettingsTab):
             self._vae,
             self._clip_skip,
             self._resolution_spin,
+            self._ph3_encoder,
+            self._ph3_lora,
+            self._upsampler,
             self._zsnr,
             self._sag,
         ]
@@ -411,10 +424,15 @@ class StylePresets(SettingsTab):
                     text = _("The VAE for this diffusion model is not installed")
                     text += ": " + ", ".join(str(p) for p in paths)
                     warn.append(text)
-                for te in arch.text_encoders:
-                    te_id = ResourceId(ResourceKind.text_encoder, Arch.all, te)
-                    if client.models.resources.get(te_id.string) is None:
-                        paths = search_paths.get(te_id.string, [])
+                encoder_arch = (
+                    Arch.ph3 if arch is Arch.h3 and self.current_style.use_ph3_encoder else arch
+                )
+                for te in encoder_arch.text_encoders:
+                    te_id = ResourceId(ResourceKind.text_encoder, encoder_arch, te)
+                    if client.models.find(te_id) is None:
+                        paths = search_paths.get(te_id.string) or search_paths.get(
+                            te_id._replace(arch=Arch.all).string, []
+                        )
                         text = _("The text encoder for this diffusion model is not installed")
                         text += ": " + ", ".join(str(p) for p in paths)
                         warn.append(text)
@@ -439,7 +457,9 @@ class StylePresets(SettingsTab):
     def _toggle_preferred_resolution(self, checked: bool):
         if checked and self._resolution_spin.value == 0:
             sd_ver = resolve_arch(self.current_style, root.connection.client_if_connected)
-            self._resolution_spin.value = 640 if sd_ver is Arch.sd15 else 1024
+            self._resolution_spin.value = (
+                2000 if sd_ver.is_h3 else (640 if sd_ver is Arch.sd15 else 1024)
+            )
         elif not checked and self._resolution_spin.value > 0:
             self._resolution_spin.value = 0
 
@@ -452,7 +472,28 @@ class StylePresets(SettingsTab):
 
     def _toggle_checkpoint_advanced(self, checked: bool):
         for widget in self._checkpoint_advanced_widgets:
-            widget.visible = checked
+            if widget not in (self._upsampler, self._ph3_encoder, self._ph3_lora):
+                widget.visible = checked
+        if checked:
+            self._update_h3_options(
+                resolve_arch(self.current_style, root.connection.client_if_connected), True
+            )
+        else:
+            self._update_h3_options(Arch.auto, False)
+
+    def _has_h3_checkpoint(self):
+        client = root.connection.client_if_connected
+        checkpoint = self._checkpoint_select.value
+        return (
+            client is not None
+            and isinstance(checkpoint, str)
+            and client.models.arch_of(checkpoint) is Arch.h3
+        )
+
+    def _update_h3_options(self, arch: Arch, expanded: bool):
+        self._upsampler.visible = expanded and arch.is_h3
+        self._ph3_lora.visible = expanded and arch is Arch.ph3 and self._has_h3_checkpoint()
+        self._ph3_encoder.visible = expanded and arch is Arch.h3
 
     def _show_builtin_info(self, style: Style):
         is_builtin = Styles.list().is_builtin(style)
@@ -477,6 +518,11 @@ class StylePresets(SettingsTab):
             valid_archs = (Arch.auto, Arch.flux, Arch.flux_k)
         elif arch.is_qwen_like:
             valid_archs = (Arch.auto, Arch.qwen, Arch.qwen_e, Arch.qwen_e_p)
+        elif arch.is_h3:
+            if self._has_h3_checkpoint():
+                valid_archs = (Arch.auto, Arch.h3, Arch.ph3)
+            else:
+                valid_archs = (Arch.auto, arch)
         elif arch.is_flux2:
             valid_archs = (Arch.auto, Arch.flux2_4b, Arch.flux2_9b)
         else:
@@ -487,6 +533,7 @@ class StylePresets(SettingsTab):
                 self._arch_select.value = self.current_style.architecture
         self._clip_skip_check.setEnabled(arch.supports_clip_skip)
         self._clip_skip.enabled = arch.supports_clip_skip and self.current_style.clip_skip > 0
+        self._update_h3_options(arch, self._checkpoint_advanced.isChecked())
         self._zsnr.enabled = arch.supports_attention_guidance
         self._sag.enabled = arch.supports_attention_guidance
 

@@ -296,13 +296,18 @@ class DocumentModel(QObject, ObservableProperties):
                 inpaint_mode = InpaintMode.add_object
 
         if not dryrun:
-            conditioning, job_regions, ref_layers = process_regions(regions, bounds, region_layer)
+            conditioning, job_regions, ref_layers = process_regions(
+                regions,
+                bounds,
+                region_layer,
+                has_canvas=mask is not None or workflow_kind is WorkflowKind.refine,
+            )
             conditioning.language = self.prompt_translation_language
         else:
-            conditioning, job_regions, ref_layers = ConditioningInput("", ""), [], {}
+            conditioning = ConditioningInput("", "", edit_reference=self.is_editing)
+            job_regions, ref_layers = [], {}
 
         seed = self.seed if self.fixed_seed else workflow.generate_seed()
-        conditioning.edit_reference = self.is_editing
         original_conditioning = conditioning
         inpaint_instruction = inpaint_mode if is_one(strength) else None
         conditioning, loras, prompt_meta = workflow.prepare_prompts(
@@ -522,9 +527,10 @@ class DocumentModel(QObject, ObservableProperties):
         if mask is not None or workflow_kind is WorkflowKind.refine:
             image = self._get_current_image(bounds, exclude_internal=False)
 
-        conditioning, job_regions, ref_layers = process_regions(regions, bounds)
+        conditioning, job_regions, ref_layers = process_regions(
+            regions, bounds, has_canvas=workflow_kind is not WorkflowKind.generate
+        )
         conditioning.language = self.prompt_translation_language
-        conditioning.edit_reference = self.is_editing
         conditioning, loras, _ = workflow.prepare_prompts(
             conditioning,
             self.active_style,
@@ -1434,10 +1440,13 @@ class AnimationWorkspace(QObject, ObservableProperties):
         bounds = Bounds(0, 0, *m.document.extent)
         is_live = self.sampling_quality is SamplingQuality.fast
         conditioning, _, ref_layers = process_regions(
-            m.regions, bounds, self._model.layers.root, time=time
+            m.regions,
+            bounds,
+            self._model.layers.root,
+            time=time,
+            has_canvas=kind is WorkflowKind.refine,
         )
         conditioning.language = m.prompt_translation_language
-        conditioning.edit_reference = m.is_editing
         conditioning, loras, _prompt_meta = workflow.prepare_prompts(
             conditioning, m.active_style, seed, m.arch, None, ref_layers, m.loras, is_live=is_live
         )

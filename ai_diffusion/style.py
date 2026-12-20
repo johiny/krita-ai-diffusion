@@ -72,6 +72,26 @@ class StyleSettings:
         ),
     )
 
+    use_ph3_encoder = Setting(
+        _("Use P-H3 text encoder"),
+        False,
+        _("Use the P-H3 text encoder with MiniMax H3 conditioning and VAE."),
+    )
+
+    auto_ph3_lora = Setting(
+        _("Automatically add P-H3 Image LoRA"),
+        True,
+        _("Disable for H3 video fine-tunes that work without the P-H3 adapter."),
+    )
+
+    prompt_upsampler = Setting(
+        _("Expand prompts"),
+        False,
+        _(
+            "Use MiniMax prompt enhancement for H3 or the Pruna upsampler for P-H3. Skipped in Live mode."
+        ),
+    )
+
     v_prediction_zsnr = Setting(
         _("V-Prediction / Zero Terminal SNR"),
         False,
@@ -122,6 +142,9 @@ class Style(QObject):
     negative_prompt: str = StyleSettings.negative_prompt.default
     vae: str = StyleSettings.vae.default
     clip_skip: int = StyleSettings.clip_skip.default
+    use_ph3_encoder: bool = StyleSettings.use_ph3_encoder.default
+    auto_ph3_lora: bool = StyleSettings.auto_ph3_lora.default
+    prompt_upsampler: bool = StyleSettings.prompt_upsampler.default
     v_prediction_zsnr: bool = StyleSettings.v_prediction_zsnr.default
     rescale_cfg: float = StyleSettings.rescale_cfg.default
     self_attention_guidance: bool = StyleSettings.self_attention_guidance.default

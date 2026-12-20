@@ -655,6 +655,18 @@ class ComfyClient(Client):
             if models.find(id) is None:
                 missing.append(id)
         has_checkpoint = any(cp.arch is sdver for cp in models.checkpoints.values())
+        if sdver.is_h3:
+            nodes = ["MiniMaxH3ImageConditioning"]
+            if sdver is Arch.ph3:
+                nodes = ["PH3ImageConditioning", "MiniMaxH3SigmaShift", "ManualSigmas"]
+                has_checkpoint = has_checkpoint or any(
+                    cp.arch is Arch.h3 for cp in models.checkpoints.values()
+                )
+            if "minimax" not in models.node_inputs.options("CLIPLoader", "type"):
+                missing.append(ResourceId(ResourceKind.node, sdver, "CLIPLoader (minimax)"))
+            for node in nodes:
+                if node not in models.node_inputs:
+                    missing.append(ResourceId(ResourceKind.node, sdver, node))
         if not has_checkpoint and sdver is Arch.illu:  # Illu checkpoints are detected as SDXL
             has_checkpoint = any(cp.arch is Arch.sdxl for cp in models.checkpoints.values())
         if not has_checkpoint:

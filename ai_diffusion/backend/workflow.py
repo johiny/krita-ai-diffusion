@@ -18,7 +18,7 @@ from ..text import (
     replace_layers,
     strip_prompt_comments,
 )
-from ..util import ensure, median_or_zero, unique
+from ..util import ensure, median_or_zero, unique, user_data_dir
 from . import resolution, resources
 from .api import (
     CheckpointInput,
@@ -165,6 +165,10 @@ def load_checkpoint_with_lora(w: ComfyWorkflow, checkpoint: CheckpointInput, mod
                 clip = w.load_clip(te["qwen_3vl_4b"], type="krea2")
             case Arch.qwen2:
                 clip = w.load_clip(te["qwen_3vl_8b"], type="qwen_image")
+            case Arch.h3 | Arch.ph3:
+                clip = w.load_clip(
+                    checkpoint.h3_text_encoder or te[arch.text_encoders[0]], type="minimax"
+                )
             case Arch.moss:
                 clip = w.load_clip(te["qwen_35_9b"], type="moss_image")
             case _:
@@ -183,7 +187,10 @@ def load_checkpoint_with_lora(w: ComfyWorkflow, checkpoint: CheckpointInput, mod
         model = w.easy_cache(model, arch)
 
     for lora in checkpoint.loras:
-        model, clip = w.load_lora(model, clip, lora.name, lora.strength, lora.strength)
+        if arch.is_h3:
+            model = w.load_lora_model(model, lora.name, lora.strength, bypass=True)
+        else:
+            model, clip = w.load_lora(model, clip, lora.name, lora.strength, lora.strength)
 
     if arch is Arch.sd3:
         model = w.model_sampling_sd3(model)
@@ -858,6 +865,220 @@ class MiscParams(NamedTuple):
     nsfw_filter: float
 
 
+def _prepare_h3_expansion(checkpoint: CheckpointInput, models: ClientModels, editing: bool):
+    encoders = models.for_arch(checkpoint.version).text_encoder
+    if checkpoint.version is Arch.ph3:
+        upsampler = encoders.find("upsampler")
+        if not upsampler or "TextGenerate" not in models.node_inputs:
+            raise ValueError(
+                _("Prompt expansion requires the P-H3 prompt upsampler and TextGenerate.")
+            )
+    else:
+        upsampler = encoders.find("edit_upsampler" if editing else "upsampler")
+        if not upsampler:
+            if editing:
+                raise ValueError(_("MiniMax edit prompt expansion requires Qwen3.5 9B."))
+            raise ValueError(_("MiniMax prompt expansion requires MiniMax-H3-Image-PE."))
+        if not all(
+            n in models.node_inputs
+            for n in ("TextGenerateV2", "JsonExtractString", "StringReplace")
+        ):
+            raise ValueError(_("Update ComfyUI to use MiniMax prompt expansion."))
+
+        folder = user_data_dir / "presets" / "minimax_h3"
+        task = folder / ("edit" if editing else "t2i") / "task_prompt.txt"
+        system = folder / "t2i" / "system_prompt.txt"
+        if task.is_file() and system.is_file():
+            checkpoint.prompt_system = system.read_text(encoding="utf-8").strip()
+            checkpoint.prompt_task = task.read_text(encoding="utf-8")
+            if editing:
+                checkpoint.prompt_task += "\nUser input: {}\noutput_text:\n"
+    checkpoint.prompt_upsampler = upsampler
+
+
+def _minimax_prompt(
+    w: ComfyWorkflow, checkpoint: CheckpointInput, text: str | Output, images: list[Output]
+):
+    clip = w.load_clip(checkpoint.prompt_upsampler, type="minimax")
+    task = checkpoint.prompt_task
+    if not task:
+        instruction = (
+            "Describe the edited picture in English. Preserve unmentioned details and identify references by <Picture n>."
+            if images
+            else "Expand the request into a detailed English image caption."
+        )
+        task = instruction + "\ninput_text: {}\noutput_text:\n"
+    prompt = w.add("StringReplace", 1, string=task, find="{}", replace=text)
+    inputs = {f"images.image{i}": image for i, image in enumerate(images, 1)}
+    caption, _, _state = w.add(
+        "TextGenerateV2",
+        3,
+        clip=clip,
+        prompt=prompt,
+        system_prompt=checkpoint.prompt_system
+        or "Return only JSON with the string fields expanded_caption and aspect_ratio.",
+        max_length=8192,
+        sampling_mode="on",
+        thinking=True,
+        use_default_template=True,
+        mtp="auto",
+        **{
+            "sampling_mode.temperature": 1.0,
+            "sampling_mode.top_k": 20,
+            "sampling_mode.top_p": 0.95,
+            "sampling_mode.min_p": 0.0,
+            "sampling_mode.repetition_penalty": 1.0,
+            "sampling_mode.presence_penalty": 0.0,
+            "sampling_mode.seed": 0,
+        },
+        **inputs,
+    )
+    return w.add("JsonExtractString", 1, json_string=caption, key="expanded_caption")
+
+
+def _ph3_prompt(
+    w: ComfyWorkflow, encoder: str, text: str | Output, extent: Extent, images: list[Output]
+):
+    clip = w.load_clip(encoder, type="minimax")
+    args: dict[str, Any] = {}
+    if images:
+        batch = w.add(
+            "ImageScaleToTotalPixels",
+            1,
+            image=images[0],
+            upscale_method="lanczos",
+            megapixels=1.0,
+            resolution_steps=1,
+        )
+        if len(images) > 1:
+            width, height, _ = w.add("GetImageSize", 3, image=batch)
+            for image in images[1:]:
+                padded = w.add(
+                    "ResizeAndPadImage",
+                    1,
+                    image=image,
+                    target_width=width,
+                    target_height=height,
+                    padding_color="white",
+                    interpolation="lanczos",
+                )
+                batch = w.batch_image(batch, padded)
+        args["image"] = batch
+        pictures = "".join(
+            f"<Picture {i}>: <|vision_start|><|image_pad|><|vision_end|>"
+            for i in range(1, len(images) + 1)
+        )
+        template = (
+            f"<|im_start|>user\n{pictures}"
+            "Edit <Picture 1>. {a}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        )
+    else:
+        ratio = min(
+            ((1, 1), (4, 3), (3, 4), (3, 2), (2, 3), (16, 9), (9, 16)),
+            key=lambda r: abs(math.log(extent.width * r[1] / (extent.height * r[0]))),
+        )
+        template = f"Aspect ratio: {ratio[0]}:{ratio[1]}\nRequest: {{a}}"
+    if isinstance(text, str):
+        text = template.format(a=text)
+    else:
+        text = w.add("StringFormat", 1, f_string=template, **{"values.a": text})
+    return w.add(
+        "TextGenerate",
+        2,
+        clip=clip,
+        prompt=text,
+        max_length=3072 if images else 2048,
+        sampling_mode="off",
+        thinking=not images,
+        use_default_template=True,
+        mtp="auto",
+        **args,
+    )[0]
+
+
+def generate_h3(w: ComfyWorkflow, request: WorkflowInput, models: ClientModels):
+    checkpoint = ensure(request.models)
+    arch = checkpoint.version
+    images = ensure(request.images)
+    extent = ScaledExtent.from_input(images.extent)
+    sampling = ensure(request.sampling)
+    cond = Conditioning.from_input(ensure(request.conditioning), sampling)
+    if cond.regions:
+        raise ValueError(_("MiniMax H3 does not support region layers. Use a selection instead."))
+    if any(not c.mode.is_ip_adapter for c in cond.control):
+        raise ValueError(_("MiniMax H3 requires reference layers instead of ControlNet."))
+
+    model, clip, vae = load_checkpoint_with_lora(w, checkpoint, models)
+    refs = [c.image.load(w) for c in cond.control]
+    canvas = None
+    if images.initial_image is not None:
+        canvas = w.load_image(images.initial_image)
+        if extent.input != extent.initial:
+            canvas = w.scale_image(canvas, extent.initial)
+        refs.insert(0, canvas)
+    limit = 9 if arch is Arch.ph3 else 16
+    if len(refs) > limit:
+        raise ValueError(
+            _("Too many input images for {model} (maximum {limit}).", model=arch.value, limit=limit)
+        )
+
+    text = cond.positive.prepare(w, cond.style_prompt)
+    if checkpoint.prompt_upsampler and text:
+        if arch is Arch.h3:
+            text = _minimax_prompt(w, checkpoint, text, refs)
+        else:
+            text = _ph3_prompt(w, checkpoint.prompt_upsampler, text, extent.initial, refs)
+    positive, latent = w.h3_conditioning(arch, clip.model, vae, text, extent.initial, refs)
+
+    if arch is Arch.ph3 or sampling.scheduler == "ph3":
+        model = w.add("MiniMaxH3SigmaShift", 1, model=model, shift_video=1.0, shift_audio=1.0)
+    if cond.negative is not None:
+        negative, _latent = w.h3_conditioning(
+            arch, clip.model, vae, cond.negative.prepare(w), extent.initial, refs
+        )
+        guider = w.cfg_guider(model, ConditioningOutput(positive, negative), sampling.cfg_scale)
+    else:
+        guider = w.basic_guider(model, positive)
+    sigmas = w.scheduler_sigmas(
+        model, sampling.scheduler, sampling.total_steps, arch, extent.initial
+    )
+    sampler = w.sampler_select(sampling.sampler)
+    # RepeatLatentBatch cannot repeat the nested audio/video latent.
+    result = None
+    for index in range(request.batch_count):
+        sampled, _denoised = w.add(
+            "SamplerCustomAdvanced",
+            2,
+            noise=w.random_noise(sampling.seed + index),
+            guider=guider,
+            sampler=sampler,
+            sigmas=sigmas,
+            latent_image=latent,
+        )
+        w.sample_count += sampling.total_steps
+        decoded = vae_decode(w, vae, sampled, checkpoint.tiled_vae)
+        result = decoded if result is None else w.batch_image(result, decoded)
+    output = ensure(result)
+    mask = None
+    if request.inpaint:
+        mask = apply_grow_feather(w, w.load_mask(ensure(images.hires_mask)), request.inpaint)
+        initial_mask = (
+            w.scale_mask(mask, extent.initial) if extent.target != extent.initial else mask
+        )
+        output = w.color_match(output, ensure(canvas), initial_mask, request.color_match)
+    output = w.nsfw_filter(output, sensitivity=request.nsfw_filter)
+    if extent.initial != extent.target:
+        output = w.scale_image(output, extent.target)
+    if request.inpaint and mask is not None:
+        bounds = request.inpaint.target_bounds
+        if extent.target != bounds.extent:
+            output = w.crop_image(output, bounds)
+            mask = w.crop_mask(mask, bounds)
+        output = w.apply_mask(output, denoise_to_compositing_mask(w, mask, request.inpaint))
+    w.send_image(output)
+    return w
+
+
 def generate(
     w: ComfyWorkflow,
     checkpoint: CheckpointInput,
@@ -1499,6 +1720,8 @@ _layer_replace = {
     Arch.flux2_9b: "image {}",
     Arch.qwen_e_p: "Picture {}",
     Arch.qwen2: "<image{}>",
+    Arch.h3: "<Picture {}>",
+    Arch.ph3: "<Picture {}>",
 }
 _control_instructions = {
     ControlMode.style: "Apply the style from {}.",
@@ -1638,13 +1861,33 @@ def prepare(
     """
     i = WorkflowInput(kind)
     i.conditioning = cond
-    i.sampling = sampling_from_style(style, strength, is_live)
+    arch = resolve_arch(style, models)
+    i.sampling = sampling_from_style(style, 1.0 if arch.is_h3 else strength, is_live)
     i.sampling.seed = seed
     i.models = style.get_models(models.checkpoints)
     i.models.loras = unique(i.models.loras + (loras or []), key=lambda l: l.name)
     i.models.dynamic_caching = perf.dynamic_caching
     i.models.tiled_vae = perf.tiled_vae
-    arch = i.models.version = resolve_arch(style, models)
+    i.models.version = arch
+    if arch is Arch.h3 and style.use_ph3_encoder:
+        encoder = models.for_arch(Arch.ph3).text_encoder.find("p_h3_image")
+        if not encoder:
+            raise ValueError(_("The P-H3 text encoder is not installed."))
+        i.models.h3_text_encoder = encoder
+    if arch is Arch.ph3:
+        ph3 = models.for_arch(arch)
+        if style.auto_ph3_lora and models.arch_of(i.models.checkpoint) is Arch.h3:
+            if "LoraLoaderBypassModelOnly" not in models.node_inputs:
+                raise ValueError(_("Update ComfyUI to use the P-H3 Image LoRA."))
+            adapter = ph3.lora.find("p_h3_image")
+            if not adapter:
+                raise ValueError(
+                    _(
+                        "Install the P-H3 Image LoRA or turn off automatic LoRA loading in the style."
+                    )
+                )
+            if not any(l.name == adapter for l in i.models.loras):
+                i.models.loras.append(LoraInput(adapter, 1.0))
 
     _check_server_has_models(i.models, i.conditioning.regions, models, files, style.name)
     _check_inpaint_model(inpaint, arch, models)
@@ -1666,11 +1909,11 @@ def prepare(
 
     elif kind is WorkflowKind.inpaint:
         assert isinstance(canvas, Image) and mask and inpaint and style
-        i.images, _ = resolution.prepare_image(
+        i.images, _batch = resolution.prepare_image(
             canvas, arch, style, perf, inpaint=inpaint.use_inpaint_model
         )
         i.images.hires_mask = mask.to_image(canvas.extent)
-        upscale_extent, _ = resolution.prepare_extent(
+        upscale_extent, _batch = resolution.prepare_extent(
             mask.bounds.extent, arch, style, perf, downscale=False
         )
         i.inpaint = InpaintParams.clamped(inpaint)
@@ -1722,6 +1965,10 @@ def prepare(
     else:
         raise ValueError(f"Workflow {kind.name} not supported by this constructor")
 
+    if arch.is_h3 and style.prompt_upsampler and not is_live:
+        editing = i.images.initial_image is not None or bool(cond.control)
+        _prepare_h3_expansion(i.models, models, editing)
+
     if arch is Arch.sdxl and i.inpaint and i.inpaint.use_inpaint_model:
         i.models.dynamic_caching = False  # inpaint model incompatible with dynamic caching
 
@@ -1763,6 +2010,19 @@ def create(i: WorkflowInput, models: ClientModels, comfy_mode=ComfyRunMode.serve
     """
     workflow = ComfyWorkflow(models.node_inputs, comfy_mode)
     misc = MiscParams(i.batch_count, i.color_match, i.nsfw_filter)
+
+    if i.models and i.models.version.is_h3:
+        if i.kind in (
+            WorkflowKind.generate,
+            WorkflowKind.refine,
+            WorkflowKind.inpaint,
+            WorkflowKind.refine_region,
+        ):
+            return generate_h3(workflow, i, models)
+        if i.kind is WorkflowKind.upscale_tiled:
+            raise ValueError(
+                _("MiniMax H3 does not support tiled refinement. Disable diffusion for upscaling.")
+            )
 
     if i.kind is WorkflowKind.generate:
         return generate(
@@ -1906,7 +2166,7 @@ def _check_server_has_loras(
             )
         for id, res in models.resources.items():
             lora_arch = ResourceId.parse(id).arch
-            if lora.name == res and arch is not lora_arch:
+            if lora.name == res and arch is not lora_arch and not (arch.is_h3 and lora_arch.is_h3):
                 raise ValueError(
                     _(
                         "Model architecture mismatch for LoRA '{lora}': Cannot use {lora_arch} LoRA with a {checkpoint_arch} checkpoint.",

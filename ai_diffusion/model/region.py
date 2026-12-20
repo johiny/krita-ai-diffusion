@@ -452,11 +452,14 @@ def process_regions(
     parent_layer: Layer | None = None,
     min_coverage=0.02,
     time: int | None = None,
+    *,
+    has_canvas=False,
 ):
     result, jobs = _process_region_masks(root, bounds, parent_layer, min_coverage)
     controls = root._model.control
     reference_mapping: dict[str, int] = {}
-    next_index = 2 if root._model.is_editing else 1
+    result.edit_reference = root._model.is_editing or (has_canvas and root._model.arch.is_h3)
+    next_index = 2 if result.edit_reference else 1
 
     def export_controls(region: Region | None = None):
         nonlocal next_index

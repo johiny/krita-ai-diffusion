@@ -124,5 +124,20 @@
         "fixed_step_count": true,
         "minimum_steps": 0,
         "cfg": 1.0
+    },
+    "MiniMax H3": {
+        "sampler": "euler",
+        "scheduler": "simple",
+        "steps": 6,
+        "minimum_steps": 6,
+        "cfg": 1.0
+    },
+    "P-H3 Image": {
+        "sampler": "euler",
+        "scheduler": "ph3",
+        "steps": 8,
+        "minimum_steps": 8,
+        "cfg": 1.0,
+        "fixed_step_count": true
     }
 }

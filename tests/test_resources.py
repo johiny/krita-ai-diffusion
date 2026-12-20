@@ -44,6 +44,15 @@ def test_same_name_same_model():
                 assert all(mf.url == of.url for mf, of in zip(m.files, o.files))
 
 
+def test_h3_architecture():
+    for name in ("h3", "minimax-h3", "minimax_h3", "minimax-h3-image", "minimax_h3_image"):
+        assert Arch.from_string(name, filename="p-h3-image.safetensors") is Arch.h3
+    for name in ("ph3", "p-h3-image", "p-image-oss"):
+        assert Arch.from_string(name, filename="minimax_h3.safetensors") is Arch.ph3
+    assert Arch.from_string("unknown", filename="minimax_h3_image.safetensors") is None
+    assert Arch.from_string("unknown", filename="p-image-oss_int8.safetensors") is None
+
+
 def test_resource_ids_exist():
     ids = chain(res.required_resource_ids, res.recommended_resource_ids)
     for resource_id in ids:
@@ -58,6 +67,8 @@ def test_resource_ids_exist():
             Arch.ernie,
             Arch.krea2,
             Arch.moss,
+            Arch.h3,
+            Arch.ph3,
         ):
             continue  # no model downloads yet
         model = res.find_resource(resource_id)

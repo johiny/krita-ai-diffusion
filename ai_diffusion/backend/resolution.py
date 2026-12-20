@@ -136,7 +136,7 @@ class ScaledExtent(NamedTuple):
 # Image resolution for diffusion should be divisible by this factor, either because it is the
 # required latent compression factor, or to avoid border artifacts with UNET models.
 def diffusion_multiple(arch: Arch):
-    return 32 if arch is Arch.qwen2 else 16
+    return 32 if arch is Arch.qwen2 or arch.is_h3 else 16
 
 
 class CheckpointResolution(NamedTuple):
@@ -203,7 +203,16 @@ def prepare_diffusion_input(
         desired, arch, style, inpaint
     )
 
-    if downscale and max_scale < 0.9 and any(x > max_size for x in desired):
+    if arch.is_h3:
+        # H3 edits the full context in one pass. Keep small inputs at the style's
+        # preferred pixel count without bypassing the performance limit.
+        preferred = style.preferred_resolution or (2000 if arch is Arch.ph3 else 0)
+        pixels = max(desired.pixel_count, preferred**2)
+        if perf.max_pixel_count > 0:
+            pixels = min(pixels, int(perf.max_pixel_count * 10**6))
+        input = extent
+        initial = desired = desired.scale_to_pixel_count(pixels).multiple_of(mult)
+    elif downscale and max_scale < 0.9 and any(x > max_size for x in desired):
         # Desired resolution is significantly larger than the maximum size. Do 2 passes:
         # first pass at checkpoint resolution, then upscale to desired resolution and refine.
         input = initial = (desired * max_scale).multiple_of(mult)

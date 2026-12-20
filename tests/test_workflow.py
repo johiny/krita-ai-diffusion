@@ -27,7 +27,7 @@ from ai_diffusion.backend.comfy_client import ComfyClient
 from ai_diffusion.backend.comfy_workflow import ComfyWorkflow
 from ai_diffusion.backend.resources import ControlMode, ResourceKind, resource_id
 from ai_diffusion.backend.workflow import detect_inpaint
-from ai_diffusion.files import File, FileCollection, FileLibrary, FileSource
+from ai_diffusion.files import File, FileCollection, FileFormat, FileLibrary, FileSource
 from ai_diffusion.image import Bounds, Extent, Image, Mask
 from ai_diffusion.pose import Pose
 from ai_diffusion.settings import PerformanceSettings
@@ -107,6 +107,199 @@ def test_inpaint_params():
 
     h = detect_inpaint(InpaintMode.fill, bounds, Arch.flux_k, no_cond, 1.0)
     assert h.fill is FillMode.none
+
+
+@pytest.mark.parametrize(
+    "arch,base_model,checkpoint",
+    [
+        (Arch.h3, "minimax-h3-image", "renamed.safetensors"),
+        (Arch.h3, "minimax-h3", "dasiwa_minimax_h3_ref2va_v5xs.safetensors"),
+        (Arch.h3, "minimax-h3", "10Eros_Max_SingularityV2_PikaFlex.safetensors"),
+        (Arch.ph3, "minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+        (Arch.ph3, "minimax-h3", "dasiwa_minimax_h3_ref2va_v5xs.safetensors"),
+        (Arch.ph3, "p-h3-image", "p-h3-image_w4a8.safetensors"),
+    ],
+)
+@pytest.mark.parametrize(
+    "kind",
+    [WorkflowKind.generate, WorkflowKind.refine, WorkflowKind.inpaint, WorkflowKind.refine_region],
+)
+def test_h3_workflow(arch: Arch, base_model: str, checkpoint: str, kind: WorkflowKind):
+    style = ensure(
+        Style.load(Path(__file__).parents[1] / "ai_diffusion" / "styles" / f"{arch.name}.json")
+    )
+    if checkpoint not in style.checkpoints:
+        style.checkpoints = [checkpoint]
+    base = ensure(Arch.from_string(base_model, filename=checkpoint))
+    models = ClientModels()
+    models.checkpoints[checkpoint] = CheckpointInfo(checkpoint, base, FileFormat.diffusion)
+    models.resources[resource_id(ResourceKind.text_encoder, arch, arch.text_encoders[0])] = (
+        "encoder"
+    )
+    models.resources[resource_id(ResourceKind.vae, arch, "default")] = "vae"
+    models.resources[resource_id(ResourceKind.text_encoder, Arch.ph3, "upsampler")] = "upsampler"
+    use_adapter = arch is Arch.ph3 and base is Arch.h3
+    if use_adapter:
+        models.resources[resource_id(ResourceKind.lora, Arch.ph3, "p_h3_image")] = "adapter"
+        models.loras = ["adapter"]
+    models.node_inputs.nodes["LoraLoaderBypassModelOnly"] = {}
+    models.resources[resource_id(ResourceKind.text_encoder, Arch.h3, "upsampler")] = "minimax_pe"
+    models.resources[resource_id(ResourceKind.text_encoder, Arch.h3, "edit_upsampler")] = "qwen35"
+    for node in ("TextGenerate", "TextGenerateV2", "JsonExtractString", "StringReplace"):
+        models.node_inputs.nodes[node] = {}
+    extent = Extent(640, 512)
+    bounds = Bounds(128, 64, 320, 256)
+    selected = kind in (WorkflowKind.inpaint, WorkflowKind.refine_region)
+
+    def prepare(is_live=False, references=None):
+        return workflow.prepare(
+            kind,
+            extent if kind is WorkflowKind.generate else Image.create(extent),
+            ConditioningInput("make a heart", control=references or []),
+            style,
+            42,
+            models,
+            FileLibrary(FileCollection(), FileCollection()),
+            PerformanceSettings(batch_size=1),
+            is_live=is_live,
+            mask=Mask.rectangle(bounds, Bounds(0, 0, *extent)) if selected else None,
+            inpaint=InpaintParams(InpaintMode.fill, bounds) if selected else None,
+            strength=0.4 if kind in (WorkflowKind.refine, WorkflowKind.refine_region) else 1.0,
+        )
+
+    request = prepare()
+    assert request.extent.initial.is_multiple_of(32)
+    assert request.extent.initial.pixel_count >= 4_000_000
+    assert request.extent.target == extent
+    request = WorkflowInput.from_dict(request.to_dict())
+    graph = workflow.create(request, models)
+    nodes = {node["class_type"]: node["inputs"] for node in graph.root.values()}
+    ph3 = arch is Arch.ph3
+    conditioning = nodes["PH3ImageConditioning" if ph3 else "MiniMaxH3ImageConditioning"]
+    assert ("images.image_1" in conditioning) == (kind is not WorkflowKind.generate)
+    assert ("ManualSigmas" in nodes) == ph3
+    assert "TextGenerate" not in nodes and "TextGenerateV2" not in nodes
+    assert ("LoraLoaderBypassModelOnly" in nodes) == use_adapter
+    assert ("MiniMaxH3SigmaShift" in nodes) == ph3
+    if use_adapter:
+        assert nodes["LoraLoaderBypassModelOnly"]["strength_model"] == pytest.approx(1.0)
+    if ph3:
+        assert len(nodes["ManualSigmas"]["sigmas"].split(",")) == 9
+    style.prompt_upsampler = True
+    expanded = workflow.create(WorkflowInput.from_dict(prepare().to_dict()), models)
+    node = "PH3ImageConditioning" if ph3 else "MiniMaxH3ImageConditioning"
+    inputs = next(n["inputs"] for n in expanded.root.values() if n["class_type"] == node)
+    generator = expanded.root[inputs["prompt"][0]]
+    if ph3:
+        assert generator["class_type"] == "TextGenerate"
+        assert generator["inputs"]["thinking"] == (kind is WorkflowKind.generate)
+    else:
+        assert generator["class_type"] == "JsonExtractString"
+        assert generator["inputs"]["key"] == "expanded_caption"
+        generator = expanded.root[generator["inputs"]["json_string"][0]]
+        assert generator["class_type"] == "TextGenerateV2"
+        assert ("images.image1" in generator["inputs"]) == (kind is not WorkflowKind.generate)
+    loader = expanded.root[generator["inputs"]["clip"][0]]
+    expected = "minimax_pe" if kind is WorkflowKind.generate else "qwen35"
+    assert loader["inputs"]["clip_name"] == ("upsampler" if ph3 else expected)
+    assert generator["inputs"]["use_default_template"]
+    if kind is WorkflowKind.generate:
+        assert not ensure(prepare(is_live=True).models).prompt_upsampler
+
+    with_refs = prepare(
+        references=[
+            ControlInput(ControlMode.reference, Image.create(size))
+            for size in (Extent(256, 320), Extent(320, 256))
+        ]
+    )
+    multi = workflow.create(WorkflowInput.from_dict(with_refs.to_dict()), models)
+    refs = next(n["inputs"] for n in multi.root.values() if n["class_type"] == node)
+    count = 2 if kind is WorkflowKind.generate else 3
+    assert [k for k in refs if k.startswith("images.")] == [
+        f"images.image_{i}" for i in range(1, count + 1)
+    ]
+    if not ph3:
+        expander = next(
+            n["inputs"] for n in multi.root.values() if n["class_type"] == "TextGenerateV2"
+        )
+        assert multi.root[expander["clip"][0]]["inputs"]["clip_name"] == "qwen35"
+        for i in range(1, count + 1):
+            assert expander[f"images.image{i}"] == refs[f"images.image_{i}"]
+
+    assert graph.sample_count == (8 if ph3 else 6)
+    if selected:
+        assert nodes["ImageCrop"]["x"] == bounds.x
+        assert nodes["ImageCrop"]["width"] == bounds.width
+        assert "ETN_ApplyMaskToImage" in nodes
+        assert "SetLatentNoiseMask" not in nodes and "VAEEncode" not in nodes
+        source, index = nodes["SamplerCustomAdvanced"]["latent_image"]
+        expected = "PH3ImageConditioning" if ph3 else "MiniMaxH3ImageConditioning"
+        assert graph.root[source]["class_type"] == expected and index == 1
+
+
+def test_h3_video_edit_options():
+    style = ensure(Style.load(Path(__file__).parents[1] / "ai_diffusion/styles/h3.json"))
+    name = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    models = ClientModels()
+    models.checkpoints[name] = CheckpointInfo(name, Arch.h3, FileFormat.diffusion)
+    models.resources[resource_id(ResourceKind.vae, Arch.h3, "default")] = "image_vae"
+    models.node_inputs.nodes["LoraLoaderBypassModelOnly"] = {}
+    style.sampler = "P-H3 Image"
+    style.use_ph3_encoder = True
+
+    def prepare():
+        return workflow.prepare(
+            WorkflowKind.refine,
+            Image.create(Extent(1216, 832)),
+            ConditioningInput("make a heart"),
+            style,
+            20261219,
+            models,
+            FileLibrary(FileCollection(), FileCollection()),
+            PerformanceSettings(batch_size=1),
+        )
+
+    with pytest.raises(ValueError, match="P-H3 text encoder"):
+        prepare()
+    models.resources[resource_id(ResourceKind.text_encoder, Arch.ph3, "p_h3_image")] = "ph3_encoder"
+    request = WorkflowInput.from_dict(prepare().to_dict())
+    assert request.extent.initial == Extent(2432, 1664)
+    graph = workflow.create(request, models)
+    nodes = {node["class_type"]: node["inputs"] for node in graph.root.values()}
+    assert nodes["CLIPLoader"]["clip_name"] == "ph3_encoder"
+    assert nodes["VAELoader"]["vae_name"] == "image_vae"
+    assert "MiniMaxH3ImageConditioning" in nodes
+    assert "LoraLoaderBypassModelOnly" not in nodes
+    assert graph.sample_count == 8
+
+    style.architecture = Arch.ph3
+    with pytest.raises(ValueError, match="P-H3 Image LoRA"):
+        prepare()
+    style.auto_ph3_lora = False
+    style.preferred_resolution = 0
+    assert prepare().extent.initial == Extent(2432, 1664)
+    style.preferred_resolution = 1000
+    assert prepare().extent.initial == Extent(1216, 832)
+    assert not ensure(prepare().models).loras
+    models.resources[resource_id(ResourceKind.lora, Arch.ph3, "p_h3_image")] = "adapter"
+    models.loras = ["adapter"]
+    assert not ensure(prepare().models).loras
+    style.auto_ph3_lora = True
+    style.loras = [{"name": "adapter", "strength": 0.5}]
+    assert ensure(prepare().models).loras == [LoraInput("adapter", 0.5)]
+
+    models.resources[resource_id(ResourceKind.vae, Arch.ph3, "default")] = "ph3_vae"
+    models.resources[resource_id(ResourceKind.text_encoder, Arch.ph3, "upsampler")] = "upsampler"
+    models.node_inputs.nodes["TextGenerate"] = {}
+    style.prompt_upsampler = True
+    request = prepare()
+    cond = ensure(request.conditioning)
+    cond.control.append(ControlInput(ControlMode.reference, Image.create(Extent(320, 512))))
+    graph = workflow.create(WorkflowInput.from_dict(request.to_dict()), models)
+    nodes = {n["class_type"]: n["inputs"] for n in graph.root.values()}
+    assert "<Picture 2>" in nodes["TextGenerate"]["prompt"]
+    assert "ResizeAndPadImage" in nodes and "ImageBatch" in nodes
+    assert "images.image_2" in nodes["PH3ImageConditioning"]
 
 
 def test_anima_lllite_control_workflow():
@@ -257,14 +450,14 @@ def test_prepare_wildcards():
     assert result.metadata["regions"][1].get("prompt_eval") is None
 
 
-@pytest.mark.parametrize("arch", [Arch.sd15, Arch.qwen_e_p])
+@pytest.mark.parametrize("arch", [Arch.sd15, Arch.qwen_e_p, Arch.h3, Arch.ph3])
 def test_prepare_prompt_layers(arch: Arch):
     files = FileLibrary(FileCollection(), FileCollection())
     mask = Mask.rectangle(Bounds(0, 0, 10, 10), Bounds(0, 0, 10, 10)).to_image()
     style = Style(Path("default.json"))
     style.checkpoints = []
     cond = ConditioningInput("prompt <layer:layer1> for <layer:layer2>")
-    cond.edit_reference = arch is Arch.qwen_e_p
+    cond.edit_reference = arch.supports_edit
     cond.regions = [
         RegionInput(mask, Bounds(0, 0, 10, 10), "region <layer:layer3>"),
         RegionInput(mask, Bounds(0, 0, 10, 10), "region without layer"),
@@ -281,6 +474,8 @@ def test_prepare_prompt_layers(arch: Arch):
     if arch is Arch.sd15:
         assert result.conditioning.positive == "prompt  for"
         assert result.metadata["prompt_final"] == f"prompt  for, {style.style_prompt}"
+    elif arch.is_h3:
+        assert result.conditioning.positive == "prompt <Picture 2> for <Picture 3>"
     else:
         assert result.conditioning.positive == "prompt Picture 2 for Picture 3"
         assert (
