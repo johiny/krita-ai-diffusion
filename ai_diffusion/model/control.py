@@ -452,6 +452,8 @@ class ControlLayerList(QObject):
                     if mapping[name] == 0:
                         mapping[name] = reference_index
                     reference_index += 1
+                elif control.mode.can_substitute_instruction(self._model.arch):
+                    reference_index += 1
         return result, mapping
 
     def _update_last_mode(self, mode: ControlMode):

@@ -302,6 +302,15 @@ async def test_generate_references(workflows_dir: Path):
         model.regions.positive = ""
         assert model.control.all == [ctrl]
 
+        client.models.checkpoints["h3.safetensors"] = CheckpointInfo("h3.safetensors", Arch.h3)
+        model.style = _make_style("h3.safetensors")
+        ctrl.set_mode(ControlMode.pose)
+        model.regions.positive = "Use <layer:b>"
+        bounds = Bounds(0, 0, 512, 512)
+        conditioning, _, mapping = process_regions(model.regions, bounds, has_canvas=True)
+        assert [c.mode for c in conditioning.control] == [ControlMode.pose, ControlMode.reference]
+        assert mapping["b"] == 3
+
 
 @qtapp
 async def test_control_layers(workflows_dir: Path):

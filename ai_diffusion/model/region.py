@@ -464,7 +464,10 @@ def process_regions(
     def export_controls(region: Region | None = None):
         nonlocal next_index
         inputs, mapping = controls.to_api(bounds, time, region, start_index=next_index)
-        next_index += sum(c.mode.is_ip_adapter for c in inputs)
+        next_index += sum(
+            c.mode.is_ip_adapter or c.mode.can_substitute_instruction(root._model.arch)
+            for c in inputs
+        )
         for name, index in mapping.items():
             if reference_mapping.get(name, 0) == 0:
                 reference_mapping[name] = index
